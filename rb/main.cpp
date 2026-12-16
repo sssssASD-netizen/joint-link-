@@ -21,9 +21,6 @@ extern "C" {
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
-using Milliseconds = std::chrono::milliseconds;
-
 volatile std::sig_atomic_t stop_requested = 0;
 
 void request_stop(int)
@@ -31,44 +28,6 @@ void request_stop(int)
     stop_requested = 1;
 }
 
-struct Status {
-    std::uint32_t tick{};
-    std::uint32_t adc{};
-    std::uint32_t duty{};
-    std::string mode;
-    std::uint32_t comm_ok{};
-    std::uint32_t skips{};
-    std::uint32_t host_enable{};
-};
-
-bool parse_field(std::string_view token, std::string_view prefix,
-                 std::uint32_t& value)
-{
-    if (token.substr(0, prefix.size()) != prefix || token.size() == prefix.size()) {
-        return false;
-    }
-    token.remove_prefix(prefix.size());
-    const char* end = token.data() + token.size();
-    const auto result = std::from_chars(token.data(), end, value);
-    return result.ec == std::errc{} && result.ptr == end;
-}
-
-bool parse_status(const std::string& line, Status& status)
-{
-    std::istringstream input(line);
-    std::string tick, adc, duty, comm, skips, enabled, extra;
-    if (!(input >> tick >> adc >> duty >> status.mode >> comm >> skips >> enabled)
-        || (input >> extra)) {
-        return false;
-    }
-    return parse_field(tick, "t=", status.tick)
-        && parse_field(adc, "a=", status.adc)
-        && parse_field(duty, "d=", status.duty)
-        && (status.mode == "RUN" || status.mode == "SAFE")
-        && parse_field(comm, "c=", status.comm_ok) && status.comm_ok <= 1
-        && parse_field(skips, "s=", status.skips)
-        && parse_field(enabled, "h=", status.host_enable) && status.host_enable <= 1;
-}
 
 bool log_line(std::ofstream& csv, const std::string& line, Milliseconds::rep host_ms)
 {
