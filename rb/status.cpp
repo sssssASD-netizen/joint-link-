@@ -1,7 +1,36 @@
 #include "status.hpp"
 
+#include <charconv>
+#include <iostream>
+#include <sstream>
+#include <string_view>
+#include <system_error>
 
-static bool parse_field(std::string_view token, std::string_view prefix,
+StatusMonitor::StatusMonitor(Clock::time_point start_time, Milliseconds timeout_ms)
+    : last_status_time(start_time), timeout(timeout_ms)
+{
+}
+
+void StatusMonitor::on_valid_status(Clock::time_point now)
+{
+    last_status_time = now;
+    if (timed_out) {
+        timed_out = false;
+        std::cout << "status recovered" << std::endl;
+    }
+}
+
+void StatusMonitor::check(Clock::time_point now)
+{
+    if (!timed_out && (now - last_status_time >= timeout)) {
+        timed_out = true;
+        std::cerr << "status timeout" << std::endl;
+    }
+}
+
+namespace {
+
+bool parse_field(std::string_view token, std::string_view prefix,
                  std::uint32_t& value)
 {
     if (token.substr(0, prefix.size()) != prefix || token.size() == prefix.size()) {
@@ -13,6 +42,30 @@ static bool parse_field(std::string_view token, std::string_view prefix,
     return result.ec == std::errc{} && result.ptr == end;
 }
 
+bool log_line(std::ofstream& csv, const std::string& line,
+              Milliseconds::rep host_ms, StatusMonitor& monitor,
+              Clock::time_point now)
+{
+    Status status;
+    if (!parse_status(line, status)) {
+        return true;
+    }
+
+    monitor.on_valid_status(now);
+
+    csv << host_ms << ',' << status.tick << ',' << status.adc << ','
+        << status.duty << ',' << status.mode << ',' << status.comm_ok << ','
+        << status.skips << ',' << status.host_enable << '\n';
+    csv.flush();
+    if (!csv) {
+        std::cerr << "cannot write CSV\n";
+        return false;
+    }
+    std::cout << "status: " << line << std::endl;
+    return true;
+}
+
+} // namespace
 
 bool parse_status(const std::string& line, Status& status)
 {
@@ -31,32 +84,9 @@ bool parse_status(const std::string& line, Status& status)
         && parse_field(enabled, "h=", status.host_enable) && status.host_enable <= 1;
 }
 
-static bool log_line(std::ofstream& csv, const std::string& line, Milliseconds::rep host_ms)
-{
-    Status status;
-    if (!parse_status(line, status)) {
-        return true;
-    }
-
-    csv << host_ms << ',' << status.tick << ',' << status.adc << ','
-        << status.duty << ',' << status.mode << ',' << status.comm_ok << ','
-        << status.skips << ',' << status.host_enable << '\n';
-    csv.flush();
-    if (!csv) {
-        std::cerr << "cannot write CSV\n";
-        return false;
-    }
-    std::cout << "status: " << line << std::endl;
-    return true;
-}
-
-struct LineReceiver {
-    std::string line;
-    bool dropping = false;
-};
-
 bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
-                   std::ofstream& csv, Milliseconds::rep host_ms)
+                   std::ofstream& csv, Milliseconds::rep host_ms,
+                   StatusMonitor& monitor, Clock::time_point now)
 {
     constexpr std::size_t max_line_size = 128;
 
@@ -66,7 +96,8 @@ bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
             continue;
         }
         if (c == '\n') {
-            if (!rx.dropping && !rx.line.empty() && !log_line(csv, rx.line, host_ms)) {
+            if (!rx.dropping && !rx.line.empty()
+                && !log_line(csv, rx.line, host_ms, monitor, now)) {
                 return false;
             }
             rx.line.clear();

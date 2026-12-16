@@ -1,8 +1,10 @@
-#pragma once 
+#pragma once
+
 #include <chrono>
-#include <cstdint>
-#include <string>
 #include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <string>
 
 using Clock = std::chrono::steady_clock;
 using Milliseconds = std::chrono::milliseconds;
@@ -15,46 +17,29 @@ struct Status {
     std::uint32_t comm_ok{};
     std::uint32_t skips{};
     std::uint32_t host_enable{};
-
 };
 
-bool log_line(std::ofstream& csv, const std::string& line, Milliseconds::rep host_ms)
-{
-    Status status;
-    if (!parse_status(line, status)) {
-        return true;
-    }
-
-    csv << host_ms << ',' << status.tick << ',' << status.adc << ','
-        << status.duty << ',' << status.mode << ',' << status.comm_ok << ','
-        << status.skips << ',' << status.host_enable << '\n';
-    csv.flush();
-    if (!csv) {
-        std::cerr << "cannot write CSV\n";
-        return false;
-    }
-    std::cout << "status: " << line << std::endl;
-    return true;
-}
-
-
-// 解析状态行，返回是否成功解析
-bool parse_status(const std::string& line, Status& status);
-
+// 状态新鲜度与超时监控
 struct StatusMonitor {
     Clock::time_point last_status_time;
     Milliseconds timeout;
-    bool time_out = false;
+    bool timed_out = false;
 
     StatusMonitor(Clock::time_point start_time, Milliseconds timeout_ms);
     void on_valid_status(Clock::time_point now);
-    void check(Clokc::time_point now);
+    void check(Clock::time_point now);
 };
 
+// 串口字节流按行拼接缓冲
 struct LineReceiver {
     std::string line;
     bool dropping = false;
-
-    template <typename Callback>
-    bool feed(const char* data, std::size_t size, Callback&& on_line);
 };
+
+// 解析一行文本状态，返回是否格式合法
+bool parse_status(const std::string& line, Status& status);
+
+// 消费串口读到的字节流，拼行后解析、写 CSV 并刷新状态监控
+bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
+                   std::ofstream& csv, Milliseconds::rep host_ms,
+                   StatusMonitor& monitor, Clock::time_point now);

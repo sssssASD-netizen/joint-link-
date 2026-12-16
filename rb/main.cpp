@@ -1,10 +1,10 @@
 #include "serial.hpp"
+#include "status.hpp"
 extern "C" {
 #include "proto.h"
 }
 
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
@@ -13,10 +13,6 @@ extern "C" {
 #include <fstream>
 #include <iostream>
 #include <poll.h>
-#include <sstream>
-#include <string>
-#include <string_view>
-#include <system_error>
 #include <unistd.h>
 
 namespace {
@@ -26,60 +22,6 @@ volatile std::sig_atomic_t stop_requested = 0;
 void request_stop(int)
 {
     stop_requested = 1;
-}
-
-
-bool log_line(std::ofstream& csv, const std::string& line, Milliseconds::rep host_ms)
-{
-    Status status;
-    if (!parse_status(line, status)) {
-        return true;
-    }
-
-    csv << host_ms << ',' << status.tick << ',' << status.adc << ','
-        << status.duty << ',' << status.mode << ',' << status.comm_ok << ','
-        << status.skips << ',' << status.host_enable << '\n';
-    csv.flush();
-    if (!csv) {
-        std::cerr << "cannot write CSV\n";
-        return false;
-    }
-    std::cout << "status: " << line << std::endl;
-    return true;
-}
-
-struct LineReceiver {
-    std::string line;
-    bool dropping = false;
-};
-
-bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
-                   std::ofstream& csv, Milliseconds::rep host_ms)
-{
-    constexpr std::size_t max_line_size = 128;
-
-    for (std::size_t i = 0; i < size; ++i) {
-        const char c = data[i];
-        if (c == '\r') {
-            continue;
-        }
-        if (c == '\n') {
-            if (!rx.dropping && !rx.line.empty() && !log_line(csv, rx.line, host_ms)) {
-                return false;
-            }
-            rx.line.clear();
-            rx.dropping = false;
-        } else if (!rx.dropping) {
-            if (rx.line.size() < max_line_size) {
-                rx.line.push_back(c);
-            } else {
-                std::cerr << "received line too long\n";
-                rx.line.clear();
-                rx.dropping = true;
-            }
-        }
-    }
-    return true;
 }
 
 bool handle_keyboard(struct pollfd& keyboard, int fd, std::uint8_t& sequence)
@@ -121,14 +63,18 @@ bool handle_keyboard(struct pollfd& keyboard, int fd, std::uint8_t& sequence)
 int run_gateway(int fd, std::ofstream& csv)
 {
     constexpr auto heartbeat_period = Milliseconds(100);
+    constexpr auto status_timeout = Milliseconds(500);
     const auto start = Clock::now();
     auto next_heartbeat = start;
     std::uint8_t sequence = 0;
     struct pollfd pfd[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
     LineReceiver rx;
+    StatusMonitor monitor(start, status_timeout);
 
     while (!stop_requested) {
         const auto now = Clock::now();
+        monitor.check(now);
+
         if (now >= next_heartbeat) {
             std::uint8_t frame[8];
             pack_heartbeat(sequence++, frame);
@@ -161,9 +107,11 @@ int run_gateway(int fd, std::ofstream& csv)
             char buf[64];
             const ssize_t n = read(fd, buf, sizeof(buf));
             if (n > 0) {
+                const auto rx_now = Clock::now();
                 const auto host_ms = std::chrono::duration_cast<Milliseconds>(
-                    Clock::now() - start).count();
-                if (!consume_bytes(rx, buf, static_cast<std::size_t>(n), csv, host_ms)) {
+                    rx_now - start).count();
+                if (!consume_bytes(rx, buf, static_cast<std::size_t>(n),
+                                   csv, host_ms, monitor, rx_now)) {
                     return 1;
                 }
             } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -186,7 +134,7 @@ int main(int argc, char* argv[])
         std::cerr << "Usage: " << argv[0] << " <serial_port> <csv_path>\n";
         return 1;
     }
-    //信号处理函数重定向到request_stop函数，SIGINT和SIGTERM信号触发时会调用该函数
+    // 信号处理函数重定向到 request_stop，SIGINT 和 SIGTERM 触发时优雅退出
     if (std::signal(SIGINT, request_stop) == SIG_ERR ||
         std::signal(SIGTERM, request_stop) == SIG_ERR) {
         std::perror("signal");
@@ -198,16 +146,15 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    //std::ios::app追加模式，不新建文件而是在文件末尾追加内容
+    // std::ios::app 追加模式，在文件末尾追加内容
     std::ofstream csv(argv[2], std::ios::app);
     if (!csv) {
         std::cerr << "cannot open CSV: " << argv[2] << '\n';
         close(fd);
         return 1;
     }
-    //为了配合 csv.tellp() 准确判断这个 CSV 文件原本是不是空的
+    // 定位到末尾以准确判断 CSV 文件原本是否为空
     csv.seekp(0, std::ios::end);
-    //检查 CSV 文件是否为空
     if (csv.tellp() == std::streampos(0)) {
         csv << "host_ms,t,a,d,state,c,skips,host_enable\n";
         csv.flush();
