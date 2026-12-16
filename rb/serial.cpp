@@ -20,15 +20,15 @@ int serial_open(const char *path) {
     return -1;
   }
 
-  cfmakeraw(&tio);
+  cfmakeraw(&tio);// 设置终端为原始模式，禁用输入和输出的处理功能，使数据以原始字节流的形式传输
   if (cfsetispeed(&tio, B115200) < 0 || cfsetospeed(&tio, B115200) < 0) {
     std::perror("Please set serial port speed first");
     close(fd);
     return -1;
   }
-  tio.c_cflag |= (CLOCAL | CREAD);
-  tio.c_cflag &= ~(CSTOPB | CRTSCTS);
-  tio.c_cflag &= ~(IXON | IXOFF | IXANY);
+  tio.c_cflag |= (CLOCAL | CREAD); // 设置本地连接和启用接收器
+  tio.c_cflag &= ~(CSTOPB | CRTSCTS);  // 设置为1个停止位，禁用硬件流控制
+  tio.c_cflag &= ~(IXON | IXOFF | IXANY);  // 禁用软件流控制
   
 
   return fd;

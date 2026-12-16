@@ -32,13 +32,12 @@ int main(int argc, char *argv[]) {
   std::cout << "Serial configured: 1152008N1, no flow control\n";
 
   constexpr char pin[] = "PING/n";
-  constexpr ssize_t ping_len = sizeof(pin) - 1;
-  cosnt ssize_t sent = write(fd, pin, ping_len);
-  if(sent <0){
+  if(serial_write_all(fd, pin, sizeof(pin) - 1) < 0){
     std::perror("Error writing to serial port");
     close(fd);
     return 1;
   }
+  std::cout << "Sent: " << pin << '\n';
 
   std::string line;
 
