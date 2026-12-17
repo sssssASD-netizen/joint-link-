@@ -11,12 +11,14 @@ using Milliseconds = std::chrono::milliseconds;
 
 struct Status {
     std::uint32_t tick{};
-    std::uint32_t adc{};
-    std::uint32_t duty{};
-    std::string mode;
-    std::uint32_t comm_ok{};
+    std::string state;       // INIT / SAFE / RUN / FAULT
+    std::uint32_t mode{};    // 0=OPEN_LOOP, 1=POSITION, 2=VELOCITY
+    std::int32_t target{};
+    std::int32_t pos{};      // 0.01 deg
+    std::int32_t vel{};      // 0.01 deg/s
+    std::int32_t duty{};     // -999..+999
+    std::uint16_t fault{};   // fault_mask bitmask
     std::uint32_t skips{};
-    std::uint32_t host_enable{};
 };
 
 // 状态新鲜度与超时监控
@@ -36,7 +38,7 @@ struct LineReceiver {
     bool dropping = false;
 };
 
-// 解析一行文本状态，返回是否格式合法
+// 解析一行 v1.0 文本状态，返回是否格式合法
 bool parse_status(const std::string& line, Status& status);
 
 // 消费串口读到的字节流，拼行后解析、写 CSV 并刷新状态监控

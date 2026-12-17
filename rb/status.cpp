@@ -1,6 +1,7 @@
 #include "status.hpp"
 
 #include <charconv>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string_view>
@@ -30,16 +31,22 @@ void StatusMonitor::check(Clock::time_point now)
 
 namespace {
 
+template <typename T>
 bool parse_field(std::string_view token, std::string_view prefix,
-                 std::uint32_t& value)
+                 T& value, int base = 10)
 {
     if (token.substr(0, prefix.size()) != prefix || token.size() == prefix.size()) {
         return false;
     }
     token.remove_prefix(prefix.size());
     const char* end = token.data() + token.size();
-    const auto result = std::from_chars(token.data(), end, value);
+    const auto result = std::from_chars(token.data(), end, value, base);
     return result.ec == std::errc{} && result.ptr == end;
+}
+
+bool is_valid_state(const std::string& state)
+{
+    return state == "INIT" || state == "SAFE" || state == "RUN" || state == "FAULT";
 }
 
 bool log_line(std::ofstream& csv, const std::string& line,
@@ -53,9 +60,11 @@ bool log_line(std::ofstream& csv, const std::string& line,
 
     monitor.on_valid_status(now);
 
-    csv << host_ms << ',' << status.tick << ',' << status.adc << ','
-        << status.duty << ',' << status.mode << ',' << status.comm_ok << ','
-        << status.skips << ',' << status.host_enable << '\n';
+    csv << host_ms << ',' << status.tick << ',' << status.state << ','
+        << status.mode << ',' << status.target << ',' << status.pos << ','
+        << status.vel << ',' << status.duty << ",0x"
+        << std::hex << std::uppercase << std::setw(4) << std::setfill('0')
+        << status.fault << std::dec << ',' << status.skips << '\n';
     csv.flush();
     if (!csv) {
         std::cerr << "cannot write CSV\n";
@@ -70,18 +79,26 @@ bool log_line(std::ofstream& csv, const std::string& line,
 bool parse_status(const std::string& line, Status& status)
 {
     std::istringstream input(line);
-    std::string tick, adc, duty, comm, skips, enabled, extra;
-    if (!(input >> tick >> adc >> duty >> status.mode >> comm >> skips >> enabled)
+    std::string tick, st, mode, tgt, pos, vel, duty, fault, skips, extra;
+    if (!(input >> tick >> st >> mode >> tgt >> pos >> vel >> duty >> fault >> skips)
         || (input >> extra)) {
         return false;
     }
+    if (!st.rfind("st=", 0) == 0) {
+        return false;
+    }
+    status.state = st.substr(3);
+
     return parse_field(tick, "t=", status.tick)
-        && parse_field(adc, "a=", status.adc)
+        && is_valid_state(status.state)
+        && parse_field(mode, "m=", status.mode) && status.mode <= 2
+        && parse_field(tgt, "tgt=", status.target)
+        && parse_field(pos, "pos=", status.pos)
+        && parse_field(vel, "vel=", status.vel)
         && parse_field(duty, "d=", status.duty)
-        && (status.mode == "RUN" || status.mode == "SAFE")
-        && parse_field(comm, "c=", status.comm_ok) && status.comm_ok <= 1
-        && parse_field(skips, "s=", status.skips)
-        && parse_field(enabled, "h=", status.host_enable) && status.host_enable <= 1;
+        && status.duty >= -999 && status.duty <= 999
+        && parse_field(fault, "f=0x", status.fault, 16)
+        && parse_field(skips, "s=", status.skips);
 }
 
 bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
