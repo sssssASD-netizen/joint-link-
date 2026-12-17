@@ -19,9 +19,21 @@ namespace {
 
 volatile std::sig_atomic_t stop_requested = 0;
 
+enum class SessionResult {
+    Stop, //CTRL+C
+    Disconnect,//串口断开
+    FatalErrot,//致命错误
+};
+
 void request_stop(int)
 {
     stop_requested = 1;
+}
+
+void wait_before_retry(int timeout_ms)
+{
+    poll(nullptr, 0, timeout_ms);
+    
 }
 
 bool handle_keyboard(struct pollfd& keyboard, int fd, std::uint8_t& sequence)
@@ -60,7 +72,7 @@ bool handle_keyboard(struct pollfd& keyboard, int fd, std::uint8_t& sequence)
     return true;
 }
 
-int run_gateway(int fd, std::ofstream& csv)
+SessionResult run_session(int fd, std::ofstream& csv)
 {
     constexpr auto heartbeat_period = Milliseconds(100);
     constexpr auto status_timeout = Milliseconds(500);
@@ -80,7 +92,7 @@ int run_gateway(int fd, std::ofstream& csv)
             pack_heartbeat(sequence++, frame);
             if (serial_write_all(fd, frame, sizeof(frame)) < 0) {
                 std::perror("write heartbeat");
-                return 1;
+                return SessionResult::Disconnect;
             }
             next_heartbeat = now + heartbeat_period;
         }
@@ -90,18 +102,19 @@ int run_gateway(int fd, std::ofstream& csv)
             ? std::chrono::ceil<Milliseconds>(remaining).count() : 0;
         const int ready = poll(pfd, 2, static_cast<int>(timeout));
         if (ready < 0) {
+            // 系统调用被中断
             if (errno == EINTR) {
                 continue;
             }
             std::perror("poll");
-            return 1;
+            return SessionResult::Disconnect;
         }
         if (stop_requested || ready == 0) {
             continue;
         }
         if (pfd[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             std::cerr << "serial disconnected or invalid\n";
-            return 1;
+            return SessionResult::FatalErrot;
         }
         if (pfd[0].revents & POLLIN) {
             char buf[64];
@@ -112,18 +125,18 @@ int run_gateway(int fd, std::ofstream& csv)
                     rx_now - start).count();
                 if (!consume_bytes(rx, buf, static_cast<std::size_t>(n),
                                    csv, host_ms, monitor, rx_now)) {
-                    return 1;
+                    return SessionResult::FatalErrot;
                 }
             } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 std::perror("read serial");
-                return 1;
+                return SessionResult::Disconnect;
             }
         }
         if (!handle_keyboard(pfd[1], fd, sequence)) {
-            return 1;
+            return SessionResult::Disconnect;
         }
     }
-    return 0;
+    return SessionResult::Stop;
 }
 
 } // namespace
@@ -164,8 +177,30 @@ int main(int argc, char* argv[])
         close(fd);
         return 1;
     }
+    const auto start = Clock::now();
+    std::uint8_t sequence = 0;
+    while (!stop_requested) {
+        
+        int fd = serial_open(argv[1]);
+        if (fd < 0) {
+            wait_before_retry(1000);
+            continue;
+        }
 
-    const int status = run_gateway(fd, csv);
+        SessionResult res = run_session(fd, csv);
+        close(fd);
+        if (res == SessionResult::Stop) {
+            return 0;
+        }
+        if (res == SessionResult::FatalErrot) {
+            return 1;
+        }
+        std::cerr << "serial disconnected, retrying...\n";
+        wait_before_retry(1000);
+
+    }
+
+    
     close(fd);
     return status;
 }
