@@ -105,11 +105,37 @@ def verify(binary, path):
             assert rows[-1]["t"] == str(tick), rows
             assert [row["host_enable"] for row in rows] == expected_history, rows
 
+        # Keep consuming heartbeats for >500ms without sending valid status
+        # to trigger a single "status timeout".
+        silent_deadline = time.monotonic() + 0.7
+        noise_sent = False
+        while time.monotonic() < silent_deadline:
+            kind, sequence, payload = read_frame(master, time.monotonic() + 1)
+            assert (kind, payload) == (1, b""), (kind, payload)
+            assert sequence == expected_sequence, (sequence, expected_sequence)
+            expected_sequence = (expected_sequence + 1) & 0xFF
+            if not noise_sent:
+                os.write(master, b"noise while silent\n")
+                noise_sent = True
+
+        # Send a valid status again to trigger "status recovered".
+        os.write(master, b"t=11 a=15 d=0 RUN c=1 s=0 h=0\r\n")
+        expected_history.append("0")
+        rows = wait_for_csv(path, len(expected_history))
+        assert rows[-1]["t"] == "11", rows
+
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=3)
         assert process.returncode == 0, (process.returncode, output)
         print(output, end="")
-        print("PASS: heartbeat, command-to-status readback (0 -> 1 -> 0), clean exit")
+        lines = output.splitlines()
+        assert lines.count("status timeout") == 1, lines
+        assert lines.count("status recovered") == 1, lines
+        assert lines.index("status timeout") < lines.index("status recovered"), lines
+        print(
+            "PASS: heartbeat, command-to-status readback (0 -> 1 -> 0), "
+            "status timeout/recovery, clean exit"
+        )
     finally:
         if process is not None:
             if process.poll() is None:
