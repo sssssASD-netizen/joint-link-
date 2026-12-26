@@ -17,6 +17,9 @@
 
 namespace {
 
+// [内存布局: 全局 .data/.bss 段] 进程与信号处理函数共享的退出标志。
+// volatile: 强制每次 while 都从虚拟内存重读，防止编译器把旧值缓存在 CPU 寄存器里。
+// sig_atomic_t: 保证被内核信号打断时，读写这个变量是不可分割的原子操作。
 volatile std::sig_atomic_t stop_requested = 0;
 
 enum class SessionResult {
@@ -25,11 +28,14 @@ enum class SessionResult {
     FatalError    // CSV 写失败 -> 程序退出
 };
 
+// [内核信号机制] 按下 Ctrl+C 时，终端驱动识别 0x03，内核给本进程打上 SIGINT 标记。
+// 在进程从内核态（例如 poll 休眠）返回用户态的瞬间，内核跳转执行本函数。
 void request_stop(int)
 {
     stop_requested = 1;
 }
 
+// 借用 poll 超时休眠 1000ms，不占 CPU；且等待期间若收到 SIGINT 会立刻被内核打断唤醒秒退。
 void wait_before_retry(int timeout_ms)
 {
     poll(nullptr, 0, timeout_ms);
@@ -131,6 +137,7 @@ SessionResult run_session(int fd, std::ofstream& csv,
 {
     constexpr auto heartbeat_period = Milliseconds(100);
     constexpr auto status_timeout = Milliseconds(500);
+    // [时钟源] steady_clock 底层调用 clock_gettime(CLOCK_MONOTONIC)（单调递增，不受校时跳变影响）。
     const auto session_start = Clock::now();
     auto next_heartbeat = session_start;
     struct pollfd pfd[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
@@ -143,6 +150,7 @@ SessionResult run_session(int fd, std::ofstream& csv,
         monitor.check(now);
 
         if (now >= next_heartbeat) {
+            // [本进程栈内存] 8 字节心跳帧，经 serial_write_all 送入内核 TTY 驱动 -> USB -> TX 引脚。
             std::uint8_t frame[PROTO_LEN_HB];
             pack_heartbeat(sequence++, frame);
             if (serial_write_all(fd, frame, sizeof(frame)) < 0) {
@@ -155,6 +163,13 @@ SessionResult run_session(int fd, std::ofstream& csv,
         const auto remaining = next_heartbeat - Clock::now();
         const auto timeout = remaining > Clock::duration::zero()
             ? std::chrono::ceil<Milliseconds>(remaining).count() : 0;
+        // [用户态 -> 内核态 -> 任务调度器]
+        // 进程在这里挂入等待队列，状态由 R(Running) 转为 S(TASK_INTERRUPTIBLE 休眠) 并让出 CPU。
+        // 只有以下 3 种硬件/内核事件会唤醒它：
+        //   1. USB-TTL 收到 STM32 字节产生中断，内核唤醒 POLLIN；
+        //   2. 键盘/终端有输入唤醒 STDIN_FILENO；
+        //   3. 100ms 硬件定时器到期（返回 0）或收到 SIGINT 信号（返回 -1, EINTR）。
+        // 可通过 `grep ctxt_switches /proc/$(pidof gateway)/status` 观察休眠切换次数。
         const int ready = poll(pfd, 2, static_cast<int>(timeout));
         if (ready < 0) {
             if (errno == EINTR) {
@@ -171,6 +186,7 @@ SessionResult run_session(int fd, std::ofstream& csv,
             return SessionResult::Disconnected;
         }
         if (pfd[0].revents & POLLIN) {
+            // [栈内存 buf] read() 穿越内核态，把内核 TTY 接收环形缓冲里的字节拷贝到本函数栈上。
             char buf[64];
             const ssize_t n = read(fd, buf, sizeof(buf));
             if (n > 0) {
@@ -243,6 +259,8 @@ int main(int argc, char* argv[])
         waiting_logged = false;
         std::cout << "serial connected: " << argv[1] << std::endl;
         const SessionResult res = run_session(fd, csv, start, sequence);
+        // [释放内核资源] 断开或退出前必须 close(fd)，否则会泄漏本进程文件描述符表项与内核引用。
+        // （对比 csv: std::ofstream 靠 RAII 在离开 main 作用域时自动析构关闭。）
         close(fd);
 
         if (res == SessionResult::Stop) {

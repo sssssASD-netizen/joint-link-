@@ -14,6 +14,8 @@ enum {
     PS_CRC1
 };
 
+// [硬件可靠性] 真实 TX/RX 铜线上可能因电机电刷/PWM 干扰出现位翻转。
+// CRC16-CCITT (0x1021) 用于在软件层过滤被电磁噪声篡改的坏帧，防止错误目标值驱动电机。
 uint16_t proto_crc16_ccitt(const uint8_t *data, size_t len)
 {
     uint16_t crc = 0xFFFFu;
@@ -50,6 +52,7 @@ static int pack_frame(uint8_t type, uint8_t seq,
     }
 
     crc = proto_crc16_ccitt(&out[2], (size_t)(4u + len));
+    // CRC 在物理线路上按大端发送（高字节先出现在 TX 引脚波形里，低字节后出）。
     out[6u + len] = (uint8_t)(crc >> 8);
     out[7u + len] = (uint8_t)(crc & 0xFFu);
     return (int)(PROTO_OVERHEAD + len);
@@ -76,6 +79,8 @@ int pack_target(uint8_t seq, uint8_t mode, int32_t target, uint8_t out[PROTO_LEN
     uint8_t payload[5];
     uint32_t u = (uint32_t)target;
 
+    // [字节序] payload 里的 32 位目标值按小端拆解（低字节先上 TX 线，高字节后出），
+    // 与 STM32 Cortex-M3 和树莓派 ARM64/x86 的原生内存字节序保持一致。
     payload[0] = mode;
     payload[1] = (uint8_t)(u & 0xFFu);
     payload[2] = (uint8_t)((u >> 8) & 0xFFu);
@@ -118,6 +123,8 @@ void proto_parser_init(ProtoParser *parser)
     parser->state = PS_SOF0;
 }
 
+// [软硬映射] 异步串口一次可能只触发 1 字节 RX 中断，也可能把两帧粘在一起读上来。
+// 逐字节状态机不依赖“一次读齐整帧”，天然抗半包、粘包和上电毛刺字节。
 int proto_parser_feed(ProtoParser *parser, uint8_t byte, ProtoFrame *out_frame)
 {
     uint8_t crc_buf[4u + PROTO_MAX_PAYLOAD];

@@ -31,6 +31,9 @@ void StatusMonitor::check(Clock::time_point now)
 
 namespace {
 
+// [内存与性能: 零拷贝视图]
+// std::string_view 在栈上只占 16 字节（指针 + 长度），直接指向原字符串内存，
+// 避免在 10~100Hz 接收循环里反复堆分配(new/delete)导致的 CPU 开销与延迟抖动。
 template <typename T>
 bool parse_field(std::string_view token, std::string_view prefix,
                  T& value, int base = 10)
@@ -65,6 +68,10 @@ bool log_line(std::ofstream& csv, const std::string& line,
         << status.vel << ',' << status.duty << ",0x"
         << std::hex << std::uppercase << std::setw(4) << std::setfill('0')
         << status.fault << std::dec << ',' << status.skips << '\n';
+    // [存储链路: 用户态缓冲 -> 内核 Page Cache -> ext4 -> SD 卡 Flash]
+    // 注意：csv.flush() 只把数据从本进程 C++ 缓冲区推到“内核内存(Page Cache)”，
+    // 并没有立刻物理写入 SD 卡 Flash！突然断电仍可能丢最后几秒；
+    // 真正强刷进 Flash 需要 fsync(fd)，但每 100ms 强刷一次会增加写放大、损耗 Flash 寿命。
     csv.flush();
     if (!csv) {
         std::cerr << "cannot write CSV\n";
