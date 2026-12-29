@@ -54,7 +54,8 @@ bool is_valid_state(const std::string& state)
 
 bool log_line(std::ofstream& csv, const std::string& line,
               Milliseconds::rep host_ms, StatusMonitor& monitor,
-              Clock::time_point now)
+              Clock::time_point now,
+              const std::function<void(const std::string&)>& on_valid_line)
 {
     Status status;
     if (!parse_status(line, status)) {
@@ -78,6 +79,9 @@ bool log_line(std::ofstream& csv, const std::string& line,
         return false;
     }
     std::cout << "status: " << line << std::endl;
+    if (on_valid_line) {
+        on_valid_line(line);
+    }
     return true;
 }
 
@@ -110,7 +114,8 @@ bool parse_status(const std::string& line, Status& status)
 
 bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
                    std::ofstream& csv, Milliseconds::rep host_ms,
-                   StatusMonitor& monitor, Clock::time_point now)
+                   StatusMonitor& monitor, Clock::time_point now,
+                   const std::function<void(const std::string&)>& on_valid_line)
 {
     constexpr std::size_t max_line_size = 128;
 
@@ -121,7 +126,7 @@ bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
         }
         if (c == '\n') {
             if (!rx.dropping && !rx.line.empty()
-                && !log_line(csv, rx.line, host_ms, monitor, now)) {
+                && !log_line(csv, rx.line, host_ms, monitor, now, on_valid_line)) {
                 return false;
             }
             rx.line.clear();

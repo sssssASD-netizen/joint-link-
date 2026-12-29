@@ -1,8 +1,10 @@
 #include "serial.hpp"
 #include "status.hpp"
+#include "tcp_server.hpp"
 #include "proto.h"
 
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
@@ -13,7 +15,10 @@
 #include <poll.h>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -132,7 +137,7 @@ bool handle_keyboard(struct pollfd& keyboard, std::string& kb_line,
     return true;
 }
 
-SessionResult run_session(int fd, std::ofstream& csv,
+SessionResult run_session(int fd, std::ofstream& csv, TcpServer& tcp,
                           Clock::time_point start, std::uint8_t& sequence)
 {
     constexpr auto heartbeat_period = Milliseconds(100);
@@ -140,7 +145,7 @@ SessionResult run_session(int fd, std::ofstream& csv,
     // [时钟源] steady_clock 底层调用 clock_gettime(CLOCK_MONOTONIC)（单调递增，不受校时跳变影响）。
     const auto session_start = Clock::now();
     auto next_heartbeat = session_start;
-    struct pollfd pfd[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+    int kb_fd = STDIN_FILENO;
     LineReceiver rx;
     std::string kb_line;
     StatusMonitor monitor(session_start, status_timeout);
@@ -160,17 +165,21 @@ SessionResult run_session(int fd, std::ofstream& csv,
             next_heartbeat = now + heartbeat_period;
         }
 
+        // [统一 I/O 多路复用] 把串口(0)、键盘(1)、TCP 监听与已连接客户端(2..)全部放进一次 poll()
+        std::vector<struct pollfd> pfds;
+        pfds.reserve(8);
+        pfds.push_back({fd, POLLIN, 0});
+        pfds.push_back({kb_fd, POLLIN, 0});
+        const std::size_t tcp_start_idx = pfds.size();
+        tcp.append_pollfds(pfds);
+
         const auto remaining = next_heartbeat - Clock::now();
         const auto timeout = remaining > Clock::duration::zero()
             ? std::chrono::ceil<Milliseconds>(remaining).count() : 0;
         // [用户态 -> 内核态 -> 任务调度器]
         // 进程在这里挂入等待队列，状态由 R(Running) 转为 S(TASK_INTERRUPTIBLE 休眠) 并让出 CPU。
-        // 只有以下 3 种硬件/内核事件会唤醒它：
-        //   1. USB-TTL 收到 STM32 字节产生中断，内核唤醒 POLLIN；
-        //   2. 键盘/终端有输入唤醒 STDIN_FILENO；
-        //   3. 100ms 硬件定时器到期（返回 0）或收到 SIGINT 信号（返回 -1, EINTR）。
-        // 可通过 `grep ctxt_switches /proc/$(pidof gateway)/status` 观察休眠切换次数。
-        const int ready = poll(pfd, 2, static_cast<int>(timeout));
+        // 串口数据、键盘输入、TCP 连接/指令或 100ms 定时器到期时由内核唤醒。
+        const int ready = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), static_cast<int>(timeout));
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
@@ -181,11 +190,11 @@ SessionResult run_session(int fd, std::ofstream& csv,
         if (stop_requested || ready == 0) {
             continue;
         }
-        if (pfd[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             std::cerr << "serial disconnected or invalid\n";
             return SessionResult::Disconnected;
         }
-        if (pfd[0].revents & POLLIN) {
+        if (pfds[0].revents & POLLIN) {
             // [栈内存 buf] read() 穿越内核态，把内核 TTY 接收环形缓冲里的字节拷贝到本函数栈上。
             char buf[64];
             const ssize_t n = read(fd, buf, sizeof(buf));
@@ -194,7 +203,10 @@ SessionResult run_session(int fd, std::ofstream& csv,
                 const auto host_ms = std::chrono::duration_cast<Milliseconds>(
                     rx_now - start).count();
                 if (!consume_bytes(rx, buf, static_cast<std::size_t>(n),
-                                   csv, host_ms, monitor, rx_now)) {
+                                   csv, host_ms, monitor, rx_now,
+                                   [&tcp](const std::string& line) {
+                                       tcp.broadcast_line(line);
+                                   })) {
                     return SessionResult::FatalError;
                 }
             } else if (n == 0) {
@@ -205,7 +217,16 @@ SessionResult run_session(int fd, std::ofstream& csv,
                 return SessionResult::Disconnected;
             }
         }
-        if (!handle_keyboard(pfd[1], kb_line, fd, sequence)) {
+        if (!handle_keyboard(pfds[1], kb_line, fd, sequence)) {
+            return SessionResult::Disconnected;
+        }
+        kb_fd = pfds[1].fd; // 若 stdin 已关闭/失效，同步置为 -1 不再监听
+
+        // 处理远程 TCP 客户端连入与遥控命令（与本地键盘共用 send_command_line）
+        if (!tcp.handle_events(pfds, tcp_start_idx,
+                               [fd, &sequence](const std::string& cmd) {
+                                   return send_command_line(cmd, fd, sequence);
+                               })) {
             return SessionResult::Disconnected;
         }
     }
@@ -216,13 +237,30 @@ SessionResult run_session(int fd, std::ofstream& csv,
 
 int main(int argc, char* argv[])
 {
-    if (argc != 3) {
-        std::cerr << "Usage: " << argv[0] << " <serial_port> <csv_path>\n";
+    if (argc < 3 || argc > 4) {
+        std::cerr << "Usage: " << argv[0] << " <serial_port> <csv_path> [tcp_port]\n";
         return 1;
     }
+
+    std::uint16_t tcp_port = 9000;
+    if (argc == 4) {
+        const std::string_view port_sv(argv[3]);
+        const auto res = std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), tcp_port);
+        if (res.ec != std::errc{} || res.ptr != port_sv.data() + port_sv.size()) {
+            std::cerr << "Invalid tcp_port: " << argv[3] << '\n';
+            return 1;
+        }
+    }
+
     if (std::signal(SIGINT, request_stop) == SIG_ERR ||
-        std::signal(SIGTERM, request_stop) == SIG_ERR) {
+        std::signal(SIGTERM, request_stop) == SIG_ERR ||
+        std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
         std::perror("signal");
+        return 1;
+    }
+
+    TcpServer tcp;
+    if (!tcp.start(tcp_port)) {
         return 1;
     }
 
@@ -258,7 +296,7 @@ int main(int argc, char* argv[])
 
         waiting_logged = false;
         std::cout << "serial connected: " << argv[1] << std::endl;
-        const SessionResult res = run_session(fd, csv, start, sequence);
+        const SessionResult res = run_session(fd, csv, tcp, start, sequence);
         // [释放内核资源] 断开或退出前必须 close(fd)，否则会泄漏本进程文件描述符表项与内核引用。
         // （对比 csv: std::ofstream 靠 RAII 在离开 main 作用域时自动析构关闭。）
         close(fd);

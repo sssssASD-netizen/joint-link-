@@ -5,6 +5,7 @@ from pathlib import Path
 import pty
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -58,12 +59,20 @@ def receive_until_type(fd, expected_type, expected_sequence):
             return payload, expected_sequence
 
 
+def pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def verify(binary, path):
     master, slave = pty.openpty()
     process = None
+    tcp_client = None
+    tcp_port = pick_free_port()
     try:
         process = subprocess.Popen(
-            [str(binary), os.ttyname(slave), str(path)],
+            [str(binary), os.ttyname(slave), str(path), str(tcp_port)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -128,6 +137,22 @@ def verify(binary, path):
         rows = wait_for_csv(path, 5)
         assert rows[-1]["t"] == "11", rows
 
+        # 5. TCP 远程控制与状态广播验证（含粘包测试：一次发两条命令）
+        tcp_client = socket.create_connection(("127.0.0.1", tcp_port), timeout=3)
+        tcp_client.sendall(b"t 0 400\n0\n")
+        payload, expected_sequence = receive_until_type(master, 3, expected_sequence)
+        mode, target = struct.unpack("<Bi", payload)
+        assert (mode, target) == (0, 400), (mode, target)
+
+        payload, expected_sequence = receive_until_type(master, 2, expected_sequence)
+        assert payload == b"\x00", payload
+
+        os.write(master, b"t=12 st=SAFE m=0 tgt=400 pos=0 vel=0 d=0 f=0x0000 s=0\r\n")
+        tcp_data = tcp_client.recv(1024).decode("ascii")
+        assert "t=12 st=SAFE m=0 tgt=400" in tcp_data, tcp_data
+        tcp_client.close()
+        tcp_client = None
+
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=3)
         assert process.returncode == 0, (process.returncode, output)
@@ -136,8 +161,10 @@ def verify(binary, path):
         assert lines.count("status timeout") == 1, lines
         assert lines.count("status recovered") == 1, lines
         assert lines.index("status timeout") < lines.index("status recovered"), lines
-        print("PASS: v1.0 protocol, clear_fault, target (-500), enable, timeout/recovery, clean exit")
+        print("PASS: v1.0 protocol, clear_fault, target (-500), enable, timeout/recovery, TCP remote, clean exit")
     finally:
+        if tcp_client is not None:
+            tcp_client.close()
         if process is not None:
             if process.poll() is None:
                 process.kill()

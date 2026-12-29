@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <string>
 
 using Clock = std::chrono::steady_clock;
@@ -41,7 +42,8 @@ struct LineReceiver {
 // 解析一行 v1.0 文本状态，返回是否格式合法
 bool parse_status(const std::string& line, Status& status);
 
-// 消费串口读到的字节流，拼行后解析、写 CSV 并刷新状态监控
+// 消费串口读到的字节流，拼行后解析、写 CSV 并刷新状态监控（可选回调转发给 TCP 广播）
 bool consume_bytes(LineReceiver& rx, const char* data, std::size_t size,
                    std::ofstream& csv, Milliseconds::rep host_ms,
-                   StatusMonitor& monitor, Clock::time_point now);
+                   StatusMonitor& monitor, Clock::time_point now,
+                   const std::function<void(const std::string&)>& on_valid_line = nullptr);
